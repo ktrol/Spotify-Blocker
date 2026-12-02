@@ -4,7 +4,8 @@
 
 A Windows app that watches the Spotify desktop client and deals with ads automatically:
 it either **mutes** an ad until it ends, or **restarts Spotify** to skip it and resumes
-your music. It also shows what's playing, with album art and playback controls, and keeps
+your music. It also shows what's playing, with album art and playback controls and a volume
+slider that follows Spotify's volume and puts it back after a restart. It also keeps
 a history of blocked ads.
 
 ## Download
@@ -15,6 +16,10 @@ a history of blocked ads.
    (the app isn't code-signed).
 
 Requires Windows 10 or 11 and the Spotify desktop app.
+
+**You only download it once.** From version 3.2.0, `AdGuard.exe` checks the latest
+release, verifies the download against GitHub's SHA-256 and replaces itself. You can turn
+this off under Settings.
 
 ## Run from source
 

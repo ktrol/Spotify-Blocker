@@ -4,8 +4,10 @@ Ad Guard for Spotify - Windows desktop app.
 Watches the Spotify desktop client. When an ad starts playing it either
   * mutes the ad until it is over (Spotify keeps running, nothing restarts), or
   * closes Spotify, relaunches it and resumes playback (skips the ad).
-It also shows what is playing, with album art and Previous / Play / Next buttons,
-and keeps a history of blocked ads.
+It also shows what is playing, with album art, Previous / Play / Next buttons and a volume
+slider that is saved and put back after every restart,
+and keeps a history of blocked ads. The .exe updates itself from this project's GitHub
+releases.
 
 Install:   py -m pip install psutil pycaw comtypes customtkinter pillow
 Optional (album art, exact pause detection, controls aimed only at Spotify):
@@ -16,7 +18,9 @@ Build EXE: py -m pip install pyinstaller
            (then zip the dist/AdGuard folder to share it)
 """
 
+import concurrent.futures
 import ctypes
+import hashlib
 import json
 import math
 import os
@@ -29,6 +33,7 @@ import threading
 import time
 import tkinter as tk
 import tkinter.font as tkfont
+import urllib.request
 from ctypes import wintypes
 from datetime import date, datetime
 from io import BytesIO
@@ -54,7 +59,7 @@ user32 = ctypes.windll.user32
 user32.IsIconic.argtypes = [wintypes.HWND]
 user32.ShowWindowAsync.argtypes = [wintypes.HWND, ctypes.c_int]
 
-APP_VERSION = "3.1.0"
+APP_VERSION = "3.2.0"
 APP_ID = "AdGuard.SpotifyAdGuard.1"
 RESAMPLE = Image.Resampling
 
@@ -94,6 +99,20 @@ SW_SHOWMINNOACTIVE = 7  # Windows: minimize a window without activating it
 
 CLASSIC_PATH = os.path.expandvars(r"%APPDATA%\Spotify\Spotify.exe")
 STORE_LAUNCH = r"shell:AppsFolder\SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"
+# Spotify's own command line tool: reads and sets the volume slider inside Spotify.
+SPOTIFY_CLI = os.path.expandvars(r"%APPDATA%\Spotify\spotify_cli.exe")
+VOLUME_POLL = 1.0            # how often the slider follows Spotify
+VOLUME_TOL = 0.02            # Spotify rounds its volume to 64 steps
+VOLUME_RESTORE_HOLD = 4.0    # after a restart, the saved volume must stick this long
+VOLUME_RESTORE_MAX = 45.0    # stop trying to restore after this long
+SONG_SETTLE = 1.5            # a song must be up this long to count as "heard"
+# Automatic updates: the newest release on GitHub replaces this exe in place.
+UPDATE_REPO = "ktrol/Spotify-Blocker"
+UPDATE_URL = f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest"
+UPDATE_ASSET = "AdGuard.exe"
+UPDATE_EVERY = 6 * 3600      # seconds between checks
+UPDATE_RETRY = 15 * 60       # sooner again after a failed check
+UPDATE_MAX_BYTES = 200_000_000
 
 # ---------- User settings (saved between launches) ----------
 
@@ -111,6 +130,9 @@ DEFAULT_SETTINGS = {
     "quiet_restart": True,
     "auto_start": True,       # start protecting as soon as the app opens
     "windows_startup": False,
+    "volume": -1.0,           # your Spotify volume (0-1), -1 until first read
+    "auto_update": True,      # install new versions from GitHub by itself
+    "last_update": "",        # version most recently installed by the updater
     "lifetime_ads": 0,
     "lifetime_saved": 0,
     "history": [],            # [unix time, seconds saved, "m" (muted) or "r" (restarted)]
@@ -136,6 +158,8 @@ def load_settings():
         cfg["mode"] = "restart"
     if cfg["ambience"] not in AMBIENCES:
         cfg["ambience"] = "nebula"
+    if not 0.0 <= cfg["volume"] <= 1.0:
+        cfg["volume"] = -1.0
     history = []
     for e in cfg["history"]:
         try:
@@ -581,6 +605,10 @@ def line_icon(name, size, color, stroke=2.0, ss=4):
     elif name == "zap":
         line((13, 2.5), (4.5, 13.5), (11.5, 13.5), (10.5, 21.5), (19.5, 10.5), (12.5, 10.5),
              closed=True)
+    elif name == "volume":
+        line((3.5, 9.5), (7.5, 9.5), (12.5, 5), (12.5, 19), (7.5, 14.5), (3.5, 14.5), closed=True)
+        arc(10, 7.5, 18, 16.5, -50, 50)
+        arc(7.5, 4.5, 21.5, 19.5, -50, 50)
     elif name == "volume_x":
         line((3.5, 9.5), (7.5, 9.5), (12.5, 5), (12.5, 19), (7.5, 14.5), (3.5, 14.5), closed=True)
         line((16.5, 9.5), (21, 14.5))
@@ -1175,6 +1203,183 @@ class VolumeKeeper:
                     self.log(f"Volume put back to {round(self.good[0] * 100)}%")
 
 
+def run_spotify_cli(*args, timeout=4.0):
+    """Output of Spotify's command line tool, or None if it failed."""
+    try:
+        r = subprocess.run([SPOTIFY_CLI, *args], capture_output=True, timeout=timeout,
+                           creationflags=subprocess.CREATE_NO_WINDOW)
+        return r.stdout.decode("utf-8", "replace") if r.returncode == 0 else None
+    except Exception:
+        return None
+
+
+def parse_cli_volume(text):
+    """`devices list` output -> (this PC's volume 0-1, None), (None, other device's name)
+    while you are playing on another device, or (None, None) if it can't be read."""
+    try:
+        data = json.loads(text)
+        devices = data["devices"]
+        me = next(d for d in devices if d.get("is_self"))
+        active = data.get("active_device_id") or ""
+        if active and active != me.get("device_id"):
+            other = next((d.get("name") for d in devices if d.get("device_id") == active), None)
+            return None, other or "another device"
+        return max(0.0, min(1.0, me["volume"] / 100.0)), None
+    except Exception:
+        return None, None
+
+
+class VolumeSync(threading.Thread):
+    """The volume slider. Follows Spotify's own volume, saves it, and puts it back after a
+    restart (a force-closed Spotify forgets changes it had not written to disk yet).
+
+    Uses Spotify's command line tool, which controls the slider inside Spotify. Without it
+    (older or Store versions) it controls Spotify's level in the Windows volume mixer."""
+
+    def __init__(self, cfg, q=None):
+        super().__init__(daemon=True)
+        self.cfg, self.q = cfg, q
+        self.use_cli = os.path.exists(SPOTIFY_CLI)
+        saved = cfg.get("volume", -1.0)
+        self.level = saved if saved >= 0 else None  # what the slider shows and restores
+        self.pending = None       # a slider change not yet sent to Spotify
+        self.live = False         # Spotify's volume can be reached right now
+        self.remote = None        # name of the other device you are playing on
+        self.restoring = False    # putting the volume back after a restart
+        self.applied = True       # the restore has reached Spotify at least once
+        self.restore_started = 0.0
+        self.matched_since = None
+        self.hold_until = 0.0     # Spotify is being closed: don't read anything
+        self.written_at = 0.0
+        self.generation = 0       # bumps on restarts, so stale readings are dropped
+        self.stop_event = threading.Event()
+        self.wake = threading.Event()
+        self.probe = None
+        self._com = threading.local()
+
+    # --- talking to Spotify ---
+
+    def _probe(self):
+        if getattr(self._com, "probe", None) is None:
+            if not self.use_cli:
+                comtypes.CoInitialize()
+            self._com.probe = SpotifyProbe()  # one per thread (COM)
+        return self._com.probe
+
+    def read(self):
+        if self.use_cli:
+            return parse_cli_volume(run_spotify_cli("devices", "list", "--format", "json"))
+        cur = self._probe().get_volume()
+        return (cur[0], None) if cur else (None, None)
+
+    def write(self, level):
+        if self.use_cli:
+            return run_spotify_cli("volume", f"{level:.3f}") is not None
+        probe = self._probe()
+        cur = probe.get_volume()
+        if cur is None:
+            return False
+        probe.set_volume(level, cur[1])
+        return True
+
+    # --- called by the window ---
+
+    def set(self, level, final=True):
+        """The slider moved. `final` (mouse released) also saves it."""
+        level = max(0.0, min(1.0, level))
+        self.level = self.pending = level
+        self.matched_since = None
+        if final:
+            self.remember(level)
+        self.wake.set()
+
+    def remember(self, level):
+        self.cfg["volume"] = round(float(level), 3)
+        save_settings(self.cfg)
+
+    # --- called by the watcher around a restart ---
+
+    def before_restart(self):
+        """Note the volume as it is right now, then stop reading while Spotify closes."""
+        self.generation += 1
+        self.hold_until = time.time() + 60.0
+        if self.pending is None and not self.restoring:
+            level, _ = self.read()
+            if level is not None and time.time() - self.written_at > 1.5:
+                if self.level is None or abs(level - self.level) > VOLUME_TOL:
+                    self.level = level
+                    self.remember(level)
+
+    def after_launch(self):
+        self.generation += 1
+        if self.level is not None:
+            self.restoring, self.applied = True, False
+            self.restore_started = time.time()
+            self.matched_since = None
+            self.remember(self.level)
+        self.hold_until = 0.0
+        self.wake.set()
+
+    # --- the loop ---
+
+    def run(self):
+        while not self.stop_event.is_set():
+            try:
+                self.step()
+            except Exception as e:
+                print("volume sync error:", e)
+            busy = self.restoring or self.pending is not None
+            self.wake.wait(0.2 if busy else VOLUME_POLL)
+            self.wake.clear()
+
+    def step(self):
+        now = time.time()
+        if now < self.hold_until:
+            return
+        if self.restoring and now - self.restore_started > VOLUME_RESTORE_MAX:
+            self.restoring, self.applied = False, True
+        if not self._probe().get_pids():
+            self.live, self.remote = False, None
+            return
+        gen = self.generation
+        if self.pending is not None and not self.restoring:
+            value = self.pending
+            if self.write(value):
+                self.written_at = time.time()
+                self.live = True
+                if self.pending == value:
+                    self.pending = None
+            return
+        level, remote = self.read()
+        if gen != self.generation:
+            return
+        self.remote = remote
+        self.live = level is not None
+        if level is None:
+            return
+        if self.restoring:
+            target = self.level
+            if abs(level - target) > VOLUME_TOL:
+                if self.write(target):
+                    self.written_at = time.time()
+                    self.applied = True
+                self.matched_since = None
+            elif self.matched_since is None:
+                self.matched_since = now
+                self.applied = True
+            elif now - self.matched_since >= VOLUME_RESTORE_HOLD:
+                self.restoring = False
+                if self.pending == target:
+                    self.pending = None
+                if self.q:
+                    self.q.put(("log", "ok", stamp(),
+                                f"Volume restored to {round(target * 100)}%"))
+        elif self.pending is None and time.time() - self.written_at > 1.5:
+            if self.level is None or abs(level - self.level) > VOLUME_TOL:
+                self.level = level  # you changed it inside Spotify: follow and save
+                self.remember(level)
+
+
 # What Spotify calls an ad, in the languages its desktop app ships in. The window title (or
 # the media session's title) is exactly one of these while an ad plays.
 AD_WORDS = {
@@ -1236,6 +1441,17 @@ def is_ad_title(title):
     """For titles from the media session, which hold only the song name (no 'Artist - ')."""
     t = _norm(title)
     return t in AD_WORDS or t in GENERIC_TITLES or t.startswith("advertisement")
+
+
+def current_song(titles, mi):
+    """The name of the real song that is up right now (not an ad), or None."""
+    for t in titles:
+        if is_track_title(t):
+            return _norm(parse_track(t)[0])
+    if (not titles and mi and mi.get("status") == "playing" and mi.get("title")
+            and not is_ad_title(mi["title"]) and media_ad_level(mi) == 0):
+        return _norm(mi["title"])
+    return None
 
 
 def stamp():
@@ -1308,16 +1524,170 @@ def press_play():
 _MUTEX = []
 
 
-def single_instance():
-    """False if Ad Guard is already running (two copies would fight over Spotify)."""
-    try:
-        handle = ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\AdGuardForSpotify")
-        if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+def single_instance(wait=0.0):
+    """False if Ad Guard is already running (two copies would fight over Spotify).
+    `wait`: seconds to give an older copy to close (used right after an update)."""
+    end = time.time() + wait
+    while True:
+        try:
+            kernel = ctypes.windll.kernel32
+            handle = kernel.CreateMutexW(None, False, "Local\\AdGuardForSpotify")
+            if kernel.GetLastError() != 183:  # not ERROR_ALREADY_EXISTS
+                _MUTEX.append(handle)
+                return True
+            kernel.CloseHandle(ctypes.c_void_p(handle))  # or we would keep it alive ourselves
+        except Exception:
+            return True
+        if time.time() >= end:
             return False
-        _MUTEX.append(handle)
+        time.sleep(0.25)
+
+
+# ---------- Automatic updates ----------
+
+def version_tuple(text):
+    nums = [int(n) for n in re.findall(r"\d+", text or "")[:3]]
+    return tuple(nums + [0] * (3 - len(nums)))
+
+
+def find_update(release, current=APP_VERSION):
+    """A GitHub 'latest release' answer -> what to download, or None if there's nothing newer.
+    Only a published release of our own repository, with a SHA-256 to check, is accepted."""
+    try:
+        if release.get("draft") or release.get("prerelease"):
+            return None
+        tag = release["tag_name"]
+        if version_tuple(tag) <= version_tuple(current):
+            return None
+        for asset in release["assets"]:
+            url, digest = asset.get("browser_download_url", ""), asset.get("digest") or ""
+            if (asset.get("name") == UPDATE_ASSET and digest.startswith("sha256:")
+                    and url.startswith(f"https://github.com/{UPDATE_REPO}/releases/download/")
+                    and 0 < asset.get("size", 0) <= UPDATE_MAX_BYTES):
+                return {"version": tag.lstrip("vV"), "url": url, "size": asset["size"],
+                        "sha256": digest[7:].lower()}
     except Exception:
         pass
-    return True
+    return None
+
+
+def _open_url(url, timeout=30):
+    req = urllib.request.Request(url, headers={"User-Agent": "AdGuard-Updater",
+                                               "Accept": "application/vnd.github+json, */*"})
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
+def download_update(info, target):
+    """Download to `target` and keep it only if size and fingerprint match GitHub's."""
+    sha, size = hashlib.sha256(), 0
+    try:
+        with _open_url(info["url"]) as r, open(target, "wb") as f:
+            while True:
+                block = r.read(262144)
+                if not block:
+                    break
+                size += len(block)
+                if size > info["size"]:
+                    break
+                sha.update(block)
+                f.write(block)
+        with open(target, "rb") as f:
+            program = f.read(2) == b"MZ"
+        if size != info["size"] or sha.hexdigest() != info["sha256"] or not program:
+            raise ValueError("the download didn't match the release")
+    except Exception:
+        remove_quietly(target)
+        raise
+
+
+def remove_quietly(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def swap_exe(exe, new):
+    """Put `new` where `exe` is. Windows allows renaming a running program, not
+    overwriting it, so the old one steps aside as .old."""
+    old = exe + ".old"
+    remove_quietly(old)
+    os.replace(exe, old)
+    try:
+        os.replace(new, exe)
+    except Exception:
+        os.replace(old, exe)
+        raise
+
+
+def undo_swap(exe):
+    try:
+        os.replace(exe + ".old", exe)
+    except OSError:
+        pass
+
+
+def start_updated(exe, args):
+    env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1")  # a fresh one-file start
+    return subprocess.Popen([exe, "--updated", *args], env=env, cwd=os.path.dirname(exe))
+
+
+class Updater(threading.Thread):
+    """Looks for a newer release now and then and downloads it next to the exe. The window
+    installs it when nothing is going on. Does nothing when run from source."""
+
+    def __init__(self, cfg, q):
+        super().__init__(daemon=True)
+        self.cfg, self.q = cfg, q
+        self.exe = sys.executable if getattr(sys, "frozen", False) else None
+        self.asked = False            # "Check now" was clicked
+        self.waiting = False          # a download is waiting to be installed
+        self.stop_event = threading.Event()
+        self.wake = threading.Event()
+
+    def check_now(self):
+        self.asked = True
+        self.wake.set()
+
+    def say(self, state, *extra):
+        self.q.put(("update", state) + extra)
+
+    def run(self):
+        delay = 5.0
+        while not self.stop_event.is_set():
+            self.wake.wait(delay)
+            self.wake.clear()
+            if self.stop_event.is_set():
+                return
+            asked, self.asked = self.asked, False
+            delay = UPDATE_EVERY
+            if self.exe is None:
+                if asked:
+                    self.say("note", "Updates apply to the .exe, not to running from source")
+                continue
+            if self.waiting or not (asked or self.cfg.get("auto_update")):
+                continue
+            try:
+                self.check(asked)
+            except Exception as e:
+                delay = UPDATE_RETRY
+                if asked:
+                    self.say("note", f"Couldn't check for updates: {e}")
+
+    def check(self, asked):
+        with _open_url(UPDATE_URL) as r:
+            info = find_update(json.load(r))
+        if info is None:
+            if asked:
+                self.say("note", f"You have the newest version ({APP_VERSION})")
+            return
+        if info["version"] == self.cfg.get("last_update") and not asked:
+            return  # installed it before and still older: don't loop on a bad release
+        self.say("note", f"Downloading version {info['version']}")
+        new = self.exe + ".new"
+        download_update(info, new)
+        self.waiting = True
+        self.say("ready", info["version"], new)
 
 
 def startup_command():
@@ -1479,7 +1849,8 @@ class MediaSession(threading.Thread):
             return None
 
     def command(self, name, timeout=1.5):
-        """'next' / 'prev' / 'play' / 'pause' / 'toggle'. True if Spotify accepted it."""
+        """'next' / 'prev' / 'play' / 'pause' / 'toggle'. True if Spotify accepted it,
+        False if not, None if it was sent but Spotify hasn't answered yet."""
         self.last_command = time.time()  # a pause you asked for is not an ad starting
         if not self.ready:
             return False
@@ -1495,6 +1866,8 @@ class MediaSession(threading.Thread):
 
         try:
             return bool(asyncio.run_coroutine_threadsafe(go(), self.loop).result(timeout))
+        except (TimeoutError, concurrent.futures.TimeoutError):
+            return None  # it may still happen: pressing a media key too would do it twice
         except Exception:
             return False
 
@@ -1593,7 +1966,7 @@ class NowPlaying(threading.Thread):
     def command(self, name):
         """Run a player command in Spotify. Returns True if it was sent to Spotify itself;
         otherwise falls back to the media keys (which go to whichever app has them)."""
-        if self.media.command(name):
+        if self.media.command(name) is not False:
             return True
         {"next": press_next, "prev": press_prev}.get(name, press_play)()
         return False
@@ -1714,8 +2087,11 @@ class AdDetector:
 class Watcher(threading.Thread):
     """Watches Spotify and deals with ads, in whichever way the settings say."""
 
-    def __init__(self, q, cfg, media=None):
+    def __init__(self, q, cfg, media=None, volume=None):
         super().__init__(daemon=True)
+        self.volume = volume    # VolumeSync, or None
+        self.last_song = None   # the last song you actually heard
+        self.song_seen = (None, 0.0)
         self.q = q
         self.cfg = cfg          # the live settings: changes apply immediately
         self.media = media      # MediaSession-like, or None
@@ -1789,7 +2165,7 @@ class Watcher(threading.Thread):
         """Play / next, aimed at Spotify itself when possible, else the media keys."""
         if self.media is not None:
             try:
-                if self.media.ready and self.media.command(name, 1.0):
+                if self.media.ready and self.media.command(name, 1.0) is not False:
                     return True
             except Exception:
                 pass
@@ -1814,6 +2190,11 @@ class Watcher(threading.Thread):
                 break
             time.sleep(0.03 if quiet else 0.1)
         time.sleep(RELAUNCH_WAIT)
+        # Give the saved volume a moment to land before any sound comes out.
+        end = time.time() + 3.0
+        while self.volume is not None and not self.volume.applied and time.time() < end:
+            settle()
+            time.sleep(0.05)
 
         # Play/Pause is a toggle, so only press it if Spotify is silent.
         playing = False
@@ -1830,18 +2211,38 @@ class Watcher(threading.Thread):
             self.send("play")
 
         if self.after_ad == "next":
-            # Wait until audio is really flowing so the Next key lands on a ready player.
-            end = time.time() + 5
-            while time.time() < end and not self.stop_event.is_set():
-                settle()
-                if probe.making_sound(self.dbg):
-                    break
-                time.sleep(0.05)
-            settle()
-            time.sleep(0.15)
-            self.send("next")
-            self.log("Skipped to the next song")
+            # Spotify may come back on the song you already heard, or already on the one
+            # after it. Only skip in the first case, or a song would be lost.
+            song = self.wait_for_song(probe, settle)
+            if song is None:
+                self.log("Couldn't tell which song is up, so nothing was skipped")
+            elif self.last_song is None:
+                self.log("Didn't hear a song before the ad, so nothing was skipped")
+            elif song == self.last_song:
+                self.send("next")
+                self.log("Spotify reopened on the last song, skipped to the next one")
+            else:
+                self.log("Spotify reopened on the next song, playing it")
         settle()
+
+    def wait_for_song(self, probe, settle, timeout=7.0):
+        """The song Spotify came back on, once it is audible and has stayed put briefly."""
+        end = time.time() + timeout
+        song, since = None, 0.0
+        while time.time() < end and not self.stop_event.is_set():
+            settle()
+            titles = probe.titles()
+            if any(is_sure_ad(x) for x in titles):
+                return None  # another ad: the detector deals with it next
+            now_song = current_song(titles, self.fresh_media())
+            if now_song is None or not probe.making_sound(self.dbg):
+                song = None
+            elif now_song != song:
+                song, since = now_song, time.time()
+            elif time.time() - since >= 0.5:
+                return song
+            time.sleep(0.05)
+        return None
 
     def restart(self, title, forced=False):
         probe, keeper = self.probe, self.keeper
@@ -1862,10 +2263,16 @@ class Watcher(threading.Thread):
                 quiet = False
             if quiet:
                 self.log("Spotify is minimized, so it will reopen minimized")
+        if self.volume is not None:
+            self.volume.before_restart()
         kill_spotify()
         probe.reset()
         keeper.start_boot()
-        launch_spotify(minimized=quiet)
+        try:
+            launch_spotify(minimized=quiet)
+        finally:
+            if self.volume is not None:
+                self.volume.after_launch()
         self.resume_playback(probe, keeper, quiet)
         if quiet:
             self.quiet_until = time.time() + QUIET_HOLD
@@ -2046,6 +2453,13 @@ class Watcher(threading.Thread):
         inputs.poll()
         last_pause = max(inputs.last_pause, getattr(self.media, "last_command", 0.0) or 0.0)
         state = det.update(now, titles, sound, mi, last_pause)
+
+        if state is None:  # remember the song you are hearing, for after a restart
+            song = current_song(titles, mi)
+            if song != self.song_seen[0]:
+                self.song_seen = (song, now)
+            elif song is not None and sound is not False and now - self.song_seen[1] >= SONG_SETTLE:
+                self.last_song = song
 
         key = (tuple(titles), sound, mi.get("status") if mi else None, media_ad_level(mi), state)
         if key != self.last_key:
@@ -2407,11 +2821,14 @@ class Segment:
         self.paint()
 
 
+VOL_X, VOL_W = 662, 250   # the volume slider on the now-playing card
+
+
 class App(ctk.CTk):
     W, H = 1000, 660
     ART = 120
 
-    def __init__(self, start_minimized=False):
+    def __init__(self, start_minimized=False, protect=None):
         super().__init__()
         self.cfg = load_settings()
         self.dark = self.cfg["theme"] != "light"
@@ -2435,6 +2852,13 @@ class App(ctk.CTk):
         self.playing_icon = False
         self.feed = NowPlaying()
         self.feed.start()
+        self.volume = VolumeSync(self.cfg, self.q)
+        self.volume.start()
+        self.vol_drag = False
+        self.updater = Updater(self.cfg, self.q)
+        self.updater.start()
+        self.update_ready = None      # (version, downloaded file)
+        self.updating = False
         self.mode = "off"
         self.page = "dashboard"
         self.sliding = False
@@ -2472,8 +2896,10 @@ class App(ctk.CTk):
                          "the file) for album art and better pause detection.")
         if start_minimized:
             self.after(300, self.iconify)
-        if self.cfg["auto_start"]:
+        if self.cfg["auto_start"] if protect is None else protect:
             self.after(900, self.auto_start)
+        if self.updater.exe:  # we started fine, so the previous version can go
+            self.after(15000, lambda: remove_quietly(self.updater.exe + ".old"))
 
         self.canvas.bind("<MouseWheel>", self.on_wheel)
         for i, (key, *_rest) in enumerate(PAGES):
@@ -2689,6 +3115,7 @@ class App(ctk.CTk):
         self.update_spotify_pill(force=True)
         try:
             self.render_now(self.feed.view(self.ad_flag, self.last_track))
+            self.render_volume()
         except Exception:
             pass
 
@@ -2805,18 +3232,33 @@ class App(ctk.CTk):
         self.np_title = self.put_text(768, 152, "", "track", "TEXT", T)
         self.np_artist = self.put_text(768, 179, "", "body", "MUTED", T)
         self.np_album = self.put_text(768, 200, "", "small", "FAINT", T)
-        self.pbar = self.put_image(632, 268, Image.new("RGBA", (2, 2)), T)
-        self.t_left = self.put_text(632, 280, "", "small", "FAINT", T)
-        self.t_right = self.put_text(956, 280, "", "small", "FAINT", T, anchor="ne")
-        self.prev_btn = Btn(self, 706, 310, 46, 46, T, kind="glass", icon="prev", icon_size=18,
+        self.pbar = self.put_image(632, 257, Image.new("RGBA", (2, 2)), T)
+        self.t_left = self.put_text(632, 266, "", "small", "FAINT", T)
+        self.t_right = self.put_text(956, 266, "", "small", "FAINT", T, anchor="ne")
+        self.prev_btn = Btn(self, 712, 289, 42, 42, T, kind="glass", icon="prev", icon_size=17,
                             command=lambda: self.player_cmd("prev"))
-        self.play_btn = Btn(self, 766, 304, 58, 58, T, kind="accent", icon="play", icon_size=22,
+        self.play_btn = Btn(self, 769, 285, 50, 50, T, kind="accent", icon="play", icon_size=20,
                             command=lambda: self.player_cmd("toggle"))
-        self.next_btn = Btn(self, 838, 310, 46, 46, T, kind="glass", icon="next", icon_size=18,
+        self.next_btn = Btn(self, 834, 289, 42, 42, T, kind="glass", icon="next", icon_size=17,
                             command=lambda: self.player_cmd("next"))
-        self.skip_btn = Btn(self, 632, 310, 324, 46, T, kind="accent", text="Skip this ad",
+        self.skip_btn = Btn(self, 632, 287, 324, 46, T, kind="accent", text="Skip this ad",
                             icon="skip", command=self.on_skip_ad)
         self.skip_btn.set_visible(False)
+
+        # volume
+        self.vol_icon = self.put_image(640, 354, Image.new("RGBA", (2, 2)), T, anchor="center")
+        vtag = self.new_tag()
+        self.vol_bar = self.put_image(VOL_X, 351, Image.new("RGBA", (2, 2)), T)
+        self.vol_knob = self.put_image(VOL_X, 354, Image.new("RGBA", (2, 2)), T, anchor="center")
+        self.vol_txt = self.put_text(956, 354, "", "small", "MUTED", T, anchor="e")
+        pad = Image.new("RGBA", (round(self.S(VOL_W + 20)), round(self.S(24))))  # grab area
+        self.put_image(VOL_X - 10, 342, pad, T + (vtag,))
+        c = self.canvas
+        c.tag_bind(vtag, "<ButtonPress-1>", self.on_volume_press)
+        c.tag_bind(vtag, "<B1-Motion>", self.on_volume_drag)
+        c.tag_bind(vtag, "<ButtonRelease-1>", self.on_volume_release)
+        c.tag_bind(vtag, "<Enter>", lambda e: c.configure(cursor="hand2"))
+        c.tag_bind(vtag, "<Leave>", lambda e: c.configure(cursor=""))
 
         # chart
         self.card(112, 392, 560, 248, T)
@@ -2951,6 +3393,18 @@ class App(ctk.CTk):
         self.put_image(136, 603, make_logo(round(self.S(20)), amb=self.cfg["ambience"]), T)
         self.put_text(164, 613, f"Ad Guard for Spotify  ·  v{APP_VERSION}", "small", "MUTED", T,
                       anchor="w")
+        self.update_sw = Switch(self, 400, 601, T, "Update automatically", "",
+                                self.cfg["auto_update"], self.on_update_changed)
+        utag = self.new_tag()
+        self.update_link = self.put_text(650, 613, "Check now", "bodysb", self.ACC,
+                                         T + (utag,), anchor="w", state="normal")
+        self.canvas.tag_bind(utag, "<Button-1>", lambda e: self.updater.check_now())
+        self.canvas.tag_bind(utag, "<Enter>", lambda e: (
+            self.canvas.configure(cursor="hand2"),
+            self.canvas.itemconfigure(self.update_link, fill=self.P["TEXT"])))
+        self.canvas.tag_bind(utag, "<Leave>", lambda e: (
+            self.canvas.configure(cursor=""),
+            self.canvas.itemconfigure(self.update_link, fill=self.ACC)))
         ftag = self.new_tag()
         self.folder_link = self.put_text(956, 613, "Open data folder", "bodysb", self.ACC,
                                          T + (ftag,), anchor="e", state="normal")
@@ -3305,6 +3759,64 @@ class App(ctk.CTk):
         self.cfg["verbose"] = value
         save_settings(self.cfg)
 
+    def on_update_changed(self, value):
+        self.cfg["auto_update"] = value
+        save_settings(self.cfg)
+        if value:
+            self.updater.wake.set()
+
+    # ----- updates -----
+
+    def on_update(self, state, *extra):
+        if state == "ready":
+            self.update_ready = extra
+            self.add_log("ok", stamp(), f"Version {extra[0]} is ready, installing when idle")
+        else:
+            self.add_log("info", stamp(), extra[0])
+
+    def maybe_install_update(self):
+        """Install a downloaded update, but never in the middle of an ad."""
+        if (self.update_ready is None or self.updating or self.ad_flag or self.action
+                or self.vol_drag or self.volume.restoring):
+            return
+        version, new = self.update_ready
+        self.update_ready, self.updating = None, True
+        exe = self.updater.exe
+        args = ["--protect" if self.running() else "--off"]
+        if self.state() == "iconic":
+            args.append("--startup")
+        try:
+            swap_exe(exe, new)
+        except Exception as e:
+            self.updating = False
+            self.add_log("warn", stamp(), f"Couldn't install the update ({e}). "
+                         "Download it from GitHub instead.")
+            return
+        previous = self.cfg.get("last_update", "")
+        self.cfg["last_update"] = version
+        save_settings(self.cfg)
+        try:
+            child = start_updated(exe, args)
+        except Exception as e:
+            self.update_failed(exe, previous, e)
+            return
+        self.add_log("ok", stamp(), f"Updated to {version}, reopening")
+
+        def hand_over():
+            if child.poll() is None:  # the new version is up and waiting for us to leave
+                self.on_close()
+            else:
+                self.update_failed(exe, previous, "the new version closed at once")
+
+        self.after(3000, hand_over)
+
+    def update_failed(self, exe, previous, why):
+        undo_swap(exe)
+        self.cfg["last_update"] = previous
+        save_settings(self.cfg)
+        self.updating = False
+        self.add_log("warn", stamp(), f"Update undone: {why}")
+
     def on_auto_changed(self, value):
         self.cfg["auto_start"] = value
         save_settings(self.cfg)
@@ -3338,7 +3850,7 @@ class App(ctk.CTk):
             self.ad_flag, self.action = False, None
             self.set_status("off")
         else:
-            self.watcher = Watcher(self.q, self.cfg, self.feed.media)
+            self.watcher = Watcher(self.q, self.cfg, self.feed.media, self.volume)
             self.watcher.start()
             self.started_at = time.time()
             self.set_status("watching")
@@ -3350,6 +3862,51 @@ class App(ctk.CTk):
             self.watcher.skip_now.set()
         else:
             self.toggle()  # protection is off: turn it on
+
+    # ----- volume slider -----
+
+    def volume_at(self, e):
+        x0 = self.canvas.coords(self.vol_bar)[0]
+        return max(0.0, min(1.0, (e.x - x0) / self.S(VOL_W)))
+
+    def on_volume_press(self, e):
+        if self.volume.remote:
+            return
+        self.vol_drag = True
+        self.volume.set(self.volume_at(e), final=False)
+        self.render_volume()
+
+    def on_volume_drag(self, e):
+        if self.vol_drag:
+            self.volume.set(self.volume_at(e), final=False)
+            self.render_volume()
+
+    def on_volume_release(self, e):
+        if self.vol_drag:
+            self.vol_drag = False
+            self.volume.set(self.volume_at(e), final=True)
+            self.render_volume()
+
+    def render_volume(self):
+        v, P = self.volume, self.P
+        level, live, remote = v.level, v.live, v.remote
+        pct = None if level is None else round(level * 100)
+        if not self.changed("volume", (pct, live, bool(remote))):
+            return
+        on = live and not remote
+        frac = 0.0 if level is None else level
+        a1 = self.A["a1"] if on else _rgb(P["FAINT"])
+        a2 = self.A["a2"] if on else _rgb(P["FAINT"])
+        self.set_image(self.vol_bar, bar_image(VOL_W, 6, frac, self.scale, P["TRACK"], a1, a2))
+        self.set_image(self.vol_knob, shape_image(14, 14, 7, self.scale, fill=(255, 255, 255, 255),
+                                                  edge=(0, 0, 0, 60), glow=(0, 0, 0, 90), pad=3))
+        x = self.canvas.coords(self.vol_bar)
+        self.canvas.coords(self.vol_knob, x[0] + self.S(7 + frac * (VOL_W - 14)), x[1] + self.S(3))
+        icon = "volume_x" if pct == 0 else "volume"
+        self.set_image(self.vol_icon, line_icon(icon, round(self.S(17)),
+                                                P["TEXT"] if on else P["MUTED"]))
+        text = "Remote" if remote else "--" if pct is None else f"{pct}%"
+        self.set_text(self.vol_txt, text, P["TEXT"] if on else P["MUTED"])
 
     def player_cmd(self, name):
         if name == "toggle":  # flip the icon at once, the card confirms it a moment later
@@ -3566,6 +4123,7 @@ class App(ctk.CTk):
                 if view["kind"] == "track" and view["title"]:
                     self.last_track = dict(view)
                 self.render_now(view)
+                self.render_volume()
         except Exception as e:  # the card must never take the window down
             print("now playing error:", e)
         self.after(300, self.refresh_now)
@@ -3736,6 +4294,8 @@ class App(ctk.CTk):
                     self.add_saved(msg[1])
                 elif kind == "crashed":
                     self.on_crashed(msg[1])
+                elif kind == "update":
+                    self.on_update(*msg[1:])
         except queue.Empty:
             pass
         self.after(100, self.pump)
@@ -3748,6 +4308,7 @@ class App(ctk.CTk):
                 self.on_crashed()
             self.update_sub()
             self.update_spotify_pill()
+            self.maybe_install_update()
             if int(time.time()) % 15 == 0:
                 self.render_recent()
             if self.changed("day", date.today().toordinal()):
@@ -3770,6 +4331,10 @@ class App(ctk.CTk):
             w.stop_event.set()
             w.join(1.5)  # lets it hand Spotify's sound back if an ad was muted
         self.feed.stop_event.set()
+        self.volume.stop_event.set()
+        self.volume.wake.set()
+        self.updater.stop_event.set()
+        self.updater.wake.set()
         self.destroy()
 
 
@@ -3778,7 +4343,7 @@ if __name__ == "__main__":
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
     except Exception:
         pass
-    if not single_instance():
+    if not single_instance(20.0 if "--updated" in sys.argv else 0.0):
         try:
             ctypes.windll.user32.MessageBoxW(0, "Ad Guard is already running.\n"
                                              "Look for it in the taskbar.",
@@ -3786,4 +4351,6 @@ if __name__ == "__main__":
         except Exception:
             pass
         sys.exit(0)
-    App(start_minimized="--startup" in sys.argv).mainloop()
+    App(start_minimized="--startup" in sys.argv,
+        protect=True if "--protect" in sys.argv else False if "--off" in sys.argv else None
+        ).mainloop()
