@@ -59,7 +59,23 @@ user32 = ctypes.windll.user32
 user32.IsIconic.argtypes = [wintypes.HWND]
 user32.ShowWindowAsync.argtypes = [wintypes.HWND, ctypes.c_int]
 
-APP_VERSION = "3.2.0"
+APP_VERSION = "3.3.0"
+# Shown on the Updates page, newest first. Add an entry with every release.
+CHANGELOG = [
+    ("3.3.0", "December 9, 2026", [
+        "Spotify no longer pops up over your game when it restarts (Settings, Ad handling)",
+        "New Updates page: see what changed after each new version",
+    ]),
+    ("3.2.0", "December 2, 2026", [
+        "Volume slider that follows Spotify and is put back after a restart",
+        "Ad Guard now updates itself, no more downloading new files",
+        "Skipping an ad no longer jumps over the next song",
+    ]),
+    ("3.1.0", "October 23, 2026", [
+        "Faster and more reliable ad detection",
+        "The activity log shows why each ad was detected and how fast",
+    ]),
+]
 APP_ID = "AdGuard.SpotifyAdGuard.1"
 RESAMPLE = Image.Resampling
 
@@ -127,7 +143,8 @@ DEFAULT_SETTINGS = {
     "verbose": False,
     "mode": "restart",        # "restart" = reopen Spotify, "mute" = silence the ad
     "after_ad": "next",
-    "quiet_restart": True,
+    "no_popup": True,         # never reopen Spotify on top of what you are doing
+    "seen_version": "",       # newest version whose Updates page you have been shown
     "auto_start": True,       # start protecting as soon as the app opens
     "windows_startup": False,
     "volume": -1.0,           # your Spotify volume (0-1), -1 until first read
@@ -620,6 +637,12 @@ def line_icon(name, size, color, stroke=2.0, ss=4):
         line((9, 17.5), (9, 5.5), (20, 3.5), (20, 15.5))
         dot(6.4, 17.5, 2.9)
         dot(17.4, 15.5, 2.9)
+    elif name == "gift":
+        rrect(3.5, 8, 20.5, 11.5, 1)
+        line((5, 11.5), (5, 20.5), (19, 20.5), (19, 11.5))
+        line((12, 8), (12, 20.5))
+        line((12, 8), (8.5, 7), (7.5, 4.8), (9.3, 3.5), (12, 8), (14.7, 3.5), (16.5, 4.8),
+             (15.5, 7), (12, 8))
     elif name == "folder":
         line((3, 6), (9.5, 6), (11.5, 8.5), (21, 8.5), (21, 19), (3, 19), closed=True)
     elif name == "arrow_right":
@@ -1491,15 +1514,60 @@ def kill_spotify():
 
 def launch_spotify(minimized=False):
     if os.path.exists(CLASSIC_PATH):
-        info = None
+        info, args = None, []
         if minimized:
+            args = ["--minimized"]  # the switch Spotify's own start-with-Windows uses
             # Ask Windows to open the window minimized and without taking focus.
             info = subprocess.STARTUPINFO()
             info.dwFlags |= subprocess.STARTF_USESHOWWINDOW
             info.wShowWindow = SW_SHOWMINNOACTIVE
-        subprocess.Popen([CLASSIC_PATH], startupinfo=info)
+        subprocess.Popen([CLASSIC_PATH, *args], startupinfo=info)
     else:  # Microsoft Store version: no options possible, the watcher minimizes it instead
         subprocess.Popen(["explorer.exe", STORE_LAUNCH])
+
+
+def window_pid(hwnd):
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return pid.value
+
+
+def open_quietly(state, using_spotify, no_popup):
+    """Should Spotify come back minimized? `state` is how its window looked before."""
+    if state != "visible":
+        return True  # it was minimized or in the tray: leave it that way
+    return bool(no_popup) and not using_spotify  # behind a game or another window
+
+
+class QuietGuard(threading.Thread):
+    """While a quietly relaunched Spotify starts up, push down any window it opens and hand
+    the keyboard back to what you were using (a game, for example)."""
+
+    SW_MINIMIZE = 6
+
+    def __init__(self, previous, seconds, probe=None):
+        super().__init__(daemon=True)
+        self.previous, self.seconds, self.probe = previous, seconds, probe
+        self.stop_event = threading.Event()
+        self.restored = 0  # times focus had to be handed back
+
+    def run(self):
+        probe = self.probe or SpotifyProbe()
+        end = time.time() + self.seconds
+        while time.time() < end and not self.stop_event.wait(0.02):
+            try:
+                self.check(probe)
+            except Exception:
+                pass
+
+    def check(self, probe):
+        probe.minimize_visible(0.1)
+        front = user32.GetForegroundWindow()
+        if front and window_pid(front) in probe.pids:
+            user32.ShowWindowAsync(front, self.SW_MINIMIZE)
+            if self.previous and user32.IsWindow(self.previous):
+                user32.SetForegroundWindow(self.previous)
+            self.restored += 1
 
 
 def press_key(vk):
@@ -2125,8 +2193,8 @@ class Watcher(threading.Thread):
         return self.cfg.get("mode", "restart")
 
     @property
-    def quiet(self):
-        return bool(self.cfg.get("quiet_restart"))
+    def no_popup(self):
+        return bool(self.cfg.get("no_popup", True))
 
     @property
     def after_ad(self):
@@ -2255,27 +2323,33 @@ class Watcher(threading.Thread):
         self.status("restarting")
         self.publish(True, "restarting")
         keeper.tick()  # grab the volume as it is right now
-        quiet = False
-        if self.quiet:
-            try:
-                quiet = probe.window_state() != "visible"
-            except Exception:
-                quiet = False
-            if quiet:
-                self.log("Spotify is minimized, so it will reopen minimized")
+        previous, using = None, False
+        try:
+            previous = user32.GetForegroundWindow()
+            using = window_pid(previous) in probe.get_pids()
+            quiet = open_quietly(probe.window_state(), using, self.no_popup)
+        except Exception:
+            quiet = self.no_popup
+        if quiet:
+            self.log("Spotify will reopen minimized, so it won't pop up")
         if self.volume is not None:
             self.volume.before_restart()
         kill_spotify()
         probe.reset()
         keeper.start_boot()
+        guard = None
+        if quiet:  # watch from before the launch, so the first window is caught
+            guard = QuietGuard(None if using else previous, 30.0)
+            guard.start()
         try:
             launch_spotify(minimized=quiet)
         finally:
             if self.volume is not None:
                 self.volume.after_launch()
         self.resume_playback(probe, keeper, quiet)
-        if quiet:
+        if guard is not None:
             self.quiet_until = time.time() + QUIET_HOLD
+            self.after_guard(guard)
         self.q.put(("ad", clock(), "restart"))
         self.log(f"Ad skipped ({time.time() - t0:.1f}s)", "ok")
         self.status("watching")
@@ -2290,6 +2364,12 @@ class Watcher(threading.Thread):
             self.backoff_until = now + LOOP_BACKOFF
             self.restarts = []
             self.log(f"Too many restarts in a row. Pausing for {int(LOOP_BACKOFF)}s", "warn")
+
+    def after_guard(self, guard):
+        """Keep the guard going a few more seconds: Spotify can pop up late."""
+        timer = threading.Timer(QUIET_HOLD, guard.stop_event.set)
+        timer.daemon = True
+        timer.start()
 
     # --- mute mode ---
 
@@ -2485,7 +2565,7 @@ class Watcher(threading.Thread):
 
         # After a quiet restart, keep Spotify minimized for a few seconds in case it
         # tries to pop its window back open while it finishes starting up.
-        if self.quiet and now < self.quiet_until:
+        if now < self.quiet_until:
             probe.minimize_visible(0.5)
 
         if forced:
@@ -2523,7 +2603,8 @@ RING_SPEED = {"waiting": 0.16, "watching": 0.2, "restarting": 0.85, "muted": 0.2
 
 PAGES = [("dashboard", "Dashboard", "Spotify ad protection at a glance", "dashboard"),
          ("activity", "Activity", "Everything Ad Guard has done this session", "activity"),
-         ("settings", "Settings", "Tune how Ad Guard looks and behaves", "sliders")]
+         ("settings", "Settings", "Tune how Ad Guard looks and behaves", "sliders"),
+         ("updates", "Updates", "What's new in Ad Guard", "gift")]
 LOG_ROWS = 15
 LOG_MAX = 500
 
@@ -2860,7 +2941,9 @@ class App(ctk.CTk):
         self.update_ready = None      # (version, downloaded file)
         self.updating = False
         self.mode = "off"
-        self.page = "dashboard"
+        # The first time you open a new version, start on what's new.
+        self.unseen = self.cfg.get("seen_version") != APP_VERSION
+        self.page = "updates" if self.unseen else "dashboard"
         self.sliding = False
         self.rebuilding = False
         self.logs = []                # (level, time text, message)
@@ -3093,6 +3176,7 @@ class App(ctk.CTk):
         self.build_dashboard(("pg-dashboard",))
         self.build_activity(("pg-activity",))
         self.build_settings(("pg-settings",))
+        self.build_updates(("pg-updates",))
         self.build_topbar()  # last, so sliding pages pass under it
         for key, *_ in PAGES:
             self.page_off[key] = 0.0
@@ -3323,6 +3407,23 @@ class App(ctk.CTk):
         self.log_empty = self.put_text(546, 380, "Nothing logged yet", "body", "FAINT", T,
                                        anchor="center")
 
+    def build_updates(self, T):
+        self.header(T, "updates")
+        self.card(112, 104, 868, 536, T)
+        y = 126
+        for i, (version, day, changes) in enumerate(CHANGELOG[:3]):
+            self.put_text(136, y, f"Version {version}", "title", "TEXT", T)
+            tag = "Installed" if version == APP_VERSION else day
+            self.put_text(956, y + 3, f"{day}  ·  Installed" if tag == "Installed" else day,
+                          "small", "GREEN" if tag == "Installed" else "MUTED", T, anchor="ne")
+            y += 38
+            for change in changes:
+                self.put_image(144, y + 9, line_icon("arrow_right", round(self.S(13)), self.ACC),
+                               T, anchor="center")
+                self.put_text(160, y, change, "body", "TEXT" if i == 0 else "MUTED", T)
+                y += 28
+            y += 22
+
     def build_settings(self, T):
         self.header(T, "settings")
 
@@ -3371,9 +3472,9 @@ class App(ctk.CTk):
         self.put_text(578, 282, caps("after a restart, play"), "cap", "MUTED", T)
         self.after_seg = Segment(self, 578, 300, 378, 34, T, list(AFTER_LABELS.items()),
                                  self.cfg["after_ad"], self.on_after_seg)
-        self.quiet_sw = Switch(self, 578, 350, T, "Reopen minimized",
-                               "If Spotify was minimized before the ad",
-                               self.cfg["quiet_restart"], self.on_quiet_changed)
+        self.quiet_sw = Switch(self, 578, 350, T, "Don't pop up on screen",
+                               "Reopen minimized unless you're using Spotify",
+                               self.cfg["no_popup"], self.on_quiet_changed)
 
         # general
         self.card(112, 416, 868, 224, T, lines=[(24, 174, 844, 174)])
@@ -3752,7 +3853,7 @@ class App(ctk.CTk):
         save_settings(self.cfg)
 
     def on_quiet_changed(self, value):
-        self.cfg["quiet_restart"] = value
+        self.cfg["no_popup"] = value
         save_settings(self.cfg)
 
     def on_debug_changed(self, value):
@@ -3783,7 +3884,8 @@ class App(ctk.CTk):
         self.update_ready, self.updating = None, True
         exe = self.updater.exe
         args = ["--protect" if self.running() else "--off"]
-        if self.state() == "iconic":
+        front = user32.GetForegroundWindow()
+        if self.state() == "iconic" or window_pid(front) != os.getpid():
             args.append("--startup")
         try:
             swap_exe(exe, new)
@@ -3816,6 +3918,13 @@ class App(ctk.CTk):
         save_settings(self.cfg)
         self.updating = False
         self.add_log("warn", stamp(), f"Update undone: {why}")
+
+    def mark_updates_seen(self):
+        """Counts as seen only once the window has really been on screen."""
+        if self.unseen and self.page == "updates" and self.state() != "iconic":
+            self.unseen = False
+            self.cfg["seen_version"] = APP_VERSION
+            save_settings(self.cfg)
 
     def on_auto_changed(self, value):
         self.cfg["auto_start"] = value
@@ -4309,6 +4418,7 @@ class App(ctk.CTk):
             self.update_sub()
             self.update_spotify_pill()
             self.maybe_install_update()
+            self.mark_updates_seen()
             if int(time.time()) % 15 == 0:
                 self.render_recent()
             if self.changed("day", date.today().toordinal()):

@@ -7,6 +7,8 @@ it either **mutes** an ad until it ends, or **restarts Spotify** to skip it and 
 your music. It also shows what's playing, with album art and playback controls and a volume
 slider that follows Spotify's volume and puts it back after a restart. It also keeps
 a history of blocked ads.
+Spotify can restart without popping up over your game, and an Updates page shows what
+changed in each version.
 
 ## Download
 
