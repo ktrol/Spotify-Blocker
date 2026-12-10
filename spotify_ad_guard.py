@@ -59,9 +59,13 @@ user32 = ctypes.windll.user32
 user32.IsIconic.argtypes = [wintypes.HWND]
 user32.ShowWindowAsync.argtypes = [wintypes.HWND, ctypes.c_int]
 
-APP_VERSION = "3.3.0"
+APP_VERSION = "3.3.1"
 # Shown on the Updates page, newest first. Add an entry with every release.
 CHANGELOG = [
+    ("3.3.1", "December 9, 2026", [
+        "New versions arrive sooner: Ad Guard now checks every 30 minutes",
+        "Turning on automatic updates checks right away and shows the result",
+    ]),
     ("3.3.0", "December 9, 2026", [
         "Spotify no longer pops up over your game when it restarts (Settings, Ad handling)",
         "New Updates page: see what changed after each new version",
@@ -126,7 +130,7 @@ SONG_SETTLE = 1.5            # a song must be up this long to count as "heard"
 UPDATE_REPO = "ktrol/Spotify-Blocker"
 UPDATE_URL = f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest"
 UPDATE_ASSET = "AdGuard.exe"
-UPDATE_EVERY = 6 * 3600      # seconds between checks
+UPDATE_EVERY = 30 * 60       # seconds between checks
 UPDATE_RETRY = 15 * 60       # sooner again after a failed check
 UPDATE_MAX_BYTES = 200_000_000
 
@@ -1731,7 +1735,8 @@ class Updater(threading.Thread):
             delay = UPDATE_EVERY
             if self.exe is None:
                 if asked:
-                    self.say("note", "Updates apply to the .exe, not to running from source")
+                    self.say("note", "Updates apply to the .exe, not to running from source",
+                             "Only in the .exe")
                 continue
             if self.waiting or not (asked or self.cfg.get("auto_update")):
                 continue
@@ -1740,18 +1745,18 @@ class Updater(threading.Thread):
             except Exception as e:
                 delay = UPDATE_RETRY
                 if asked:
-                    self.say("note", f"Couldn't check for updates: {e}")
+                    self.say("note", f"Couldn't check for updates: {e}", "Check failed")
 
     def check(self, asked):
         with _open_url(UPDATE_URL) as r:
             info = find_update(json.load(r))
         if info is None:
             if asked:
-                self.say("note", f"You have the newest version ({APP_VERSION})")
+                self.say("note", f"You have the newest version ({APP_VERSION})", "Up to date")
             return
         if info["version"] == self.cfg.get("last_update") and not asked:
             return  # installed it before and still older: don't loop on a bad release
-        self.say("note", f"Downloading version {info['version']}")
+        self.say("note", f"Downloading version {info['version']}", "Downloading…")
         new = self.exe + ".new"
         download_update(info, new)
         self.waiting = True
@@ -2939,6 +2944,7 @@ class App(ctk.CTk):
         self.updater = Updater(self.cfg, self.q)
         self.updater.start()
         self.update_ready = None      # (version, downloaded file)
+        self.update_reset = None      # timer that restores the "Check now" link
         self.updating = False
         self.mode = "off"
         # The first time you open a new version, start on what's new.
@@ -3499,7 +3505,7 @@ class App(ctk.CTk):
         utag = self.new_tag()
         self.update_link = self.put_text(650, 613, "Check now", "bodysb", self.ACC,
                                          T + (utag,), anchor="w", state="normal")
-        self.canvas.tag_bind(utag, "<Button-1>", lambda e: self.updater.check_now())
+        self.canvas.tag_bind(utag, "<Button-1>", lambda e: self.check_updates())
         self.canvas.tag_bind(utag, "<Enter>", lambda e: (
             self.canvas.configure(cursor="hand2"),
             self.canvas.itemconfigure(self.update_link, fill=self.P["TEXT"])))
@@ -3864,7 +3870,23 @@ class App(ctk.CTk):
         self.cfg["auto_update"] = value
         save_settings(self.cfg)
         if value:
-            self.updater.wake.set()
+            self.check_updates()
+        else:
+            self.update_status("Check now")
+
+    def check_updates(self):
+        self.update_status("Checking…")
+        self.updater.check_now()
+
+    def update_status(self, text):
+        """Show a result where the 'Check now' link is, then bring the link back."""
+        self.set_text(self.update_link, text)
+        if self.update_reset:
+            self.after_cancel(self.update_reset)
+            self.update_reset = None
+        if text != "Check now":
+            self.update_reset = self.after(
+                5000, lambda: self.set_text(self.update_link, "Check now"))
 
     # ----- updates -----
 
@@ -3872,8 +3894,10 @@ class App(ctk.CTk):
         if state == "ready":
             self.update_ready = extra
             self.add_log("ok", stamp(), f"Version {extra[0]} is ready, installing when idle")
+            self.update_status("Installing…")
         else:
             self.add_log("info", stamp(), extra[0])
+            self.update_status(extra[1])
 
     def maybe_install_update(self):
         """Install a downloaded update, but never in the middle of an ad."""
